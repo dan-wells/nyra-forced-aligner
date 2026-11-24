@@ -64,7 +64,7 @@ class Aligner:
     def __init__(self, model: str | Path | None = None, *,
                  language: str = "en", pro: bool = False,
                  device: str | None = None, precision: str | None = None,
-                 wavlm_batch: int = 8):
+                 wavlm_batch_seconds: float = 240.0):
         """Forced aligner.
 
         model:     local model directory or Hugging Face repo id. Default:
@@ -88,7 +88,7 @@ class Aligner:
         if precision is None:
             precision = "fp16" if device.startswith("cuda") else "fp32"
         self.precision = precision
-        self.wavlm_batch = wavlm_batch
+        self.wavlm_batch_seconds = wavlm_batch_seconds
         self._wavlm = None
         self._all_pdfs = None
         self.g2p = G2P(self.model.phone_map,
@@ -120,10 +120,11 @@ class Aligner:
     def features_torch(self, audio) -> "torch.Tensor":
         """Extract + project features fully on self.device (float32)."""
         waveform = load_audio(audio)
-        raw = extract_wavlm(self.wavlm, waveform,
+        raw = extract_wavlm(self.wavlm, [waveform],
                             layer=self.model.meta["wavlm_layer"],
-                            device=self.device, batch_size=self.wavlm_batch,
-                            return_torch=True)
+                            device=self.device,
+                            batch_seconds=self.wavlm_batch_seconds,
+                            return_torch=True)[0]
         return apply_chain_torch(raw, self.model.feature_chain,
                                  self.model.torch_arrays(self.device))
 

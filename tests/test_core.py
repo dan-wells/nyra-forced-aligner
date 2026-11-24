@@ -203,7 +203,7 @@ class _LocalWavLM:
         import torch
         yield torch.zeros(1)
 
-    def __call__(self, x, output_hidden_states=True):
+    def __call__(self, x, attention_mask=None, output_hidden_states=True):
         from types import SimpleNamespace
         frames = x.unfold(1, 400, 320).mean(-1, keepdim=True)
         return SimpleNamespace(hidden_states=[frames] * 24)
@@ -217,11 +217,32 @@ def test_leading_pad_keeps_every_frame_in_place(seconds):
 
     n = round(seconds * 16_000)
     wave = torch.linspace(-1, 1, n)[None, :]
-    plain = extract_wavlm(_LocalWavLM(), wave, layer=23, return_torch=True, lead_pad_samples=0)
-    padded = extract_wavlm(_LocalWavLM(), wave, layer=23, return_torch=True)
+    plain = extract_wavlm(_LocalWavLM(), [wave], layer=23, return_torch=True,
+                          lead_pad_samples=0)[0]
+    padded = extract_wavlm(_LocalWavLM(), [wave], layer=23, return_torch=True)[0]
     assert LEAD_PAD_SAMPLES == 3840
     assert len(plain) == len(padded) == 2 * wavlm_frames(n)
     # Frame 0 is interpolated against the pad instead of clamped; the rest match.
     assert torch.allclose(plain[1:], padded[1:], atol=1e-6)
     with pytest.raises(ValueError):
-        extract_wavlm(_LocalWavLM(), wave, layer=23, lead_pad_samples=100)
+        extract_wavlm(_LocalWavLM(), [wave], layer=23, lead_pad_samples=100)
+
+
+def test_batched_extraction_matches_one_recording_at_a_time():
+    """Packing windows of several recordings into padded batches changes nothing."""
+    import torch
+    from nyra_align.features import _pack_windows, extract_wavlm
+
+    gen = torch.Generator().manual_seed(0)
+    waves = [torch.randn((1, round(s * 16_000)), generator=gen)
+             for s in (2.0, 65.3, 0.5, 31.0, 12.7)]
+    batched = extract_wavlm(_LocalWavLM(), waves, return_torch=True)
+    for wave, feats in zip(waves, batched):
+        alone = extract_wavlm(_LocalWavLM(), [wave], batch_seconds=0,
+                                    return_torch=True)[0]
+        assert feats.shape == alone.shape
+        assert torch.allclose(feats, alone, atol=1e-6)
+
+    batches = _pack_windows([100, 300, 200, 50], batch_samples=600)
+    assert batches == [[1, 2], [0, 3]]
+    assert _pack_windows([700], batch_samples=600) == [[0]]

@@ -111,17 +111,46 @@ def load_audio(audio, sample_rate: int = 16_000) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(wav))
 
 
-def extract_wavlm(model, waveform: torch.Tensor, layer: int = 23,
-                  device: str = "cpu", batch_size: int = 8,
-                  return_torch: bool = False,
-                  lead_pad_samples: int = LEAD_PAD_SAMPLES):
-    """(1, N) waveform -> (T_10ms, 1024) float32, windowed for long audio.
+def window_starts(num_samples: int) -> list[int]:
+    """Start samples of the 30 s windows (1 s overlap) covering a recording."""
+    max_samples = MAX_AUDIO_SECONDS * 16_000
+    step = max_samples - BATCH_OVERLAP_SECONDS * 16_000
+    starts = [0]
+    while starts[-1] + max_samples < num_samples:
+        starts.append(starts[-1] + step)
+    return starts
 
-    Long recordings are cut into 30 s windows with 1 s overlap; all
-    equal-length windows run through WavLM in batches (one forward per
-    `batch_size` windows), the shorter tail window runs on its own. The
-    stitch, 20->10 ms upsample, and (optionally) everything downstream stay
-    on `device`.
+
+def _pack_windows(lengths: list[int], batch_samples: int) -> list[list[int]]:
+    """Group window indices into batches of at most `batch_samples` padded samples.
+
+    Windows are sorted longest first, so each batch pads to its first member
+    and windows of similar length share a batch. A window longer than the
+    budget still gets a batch of its own.
+    """
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    batches: list[list[int]] = []
+    for i in order:
+        if batches and (len(batches[-1]) + 1) * lengths[batches[-1][0]] <= batch_samples:
+            batches[-1].append(i)
+        else:
+            batches.append([i])
+    return batches
+
+
+def extract_wavlm(model, waveforms: list, layer: int = 23,
+                  device: str = "cpu", batch_seconds: float = 240.0,
+                  return_torch: bool = False,
+                  lead_pad_samples: int = LEAD_PAD_SAMPLES) -> list:
+    """(1, N) waveforms -> (T_10ms, 1024) float32 features, batched.
+
+    Each (1, N) waveform gets the leading pad and is cut into 30 s windows
+    with 1 s overlap. The windows of all recordings are packed into
+    zero-padded batches of at most `batch_seconds` of audio, run with an
+    attention mask, and stitched back per recording. WavLM-large zeroes the
+    padded frames before its positional convolution and masks them as
+    attention keys, so a recording's features do not depend on what it is
+    batched with (up to float rounding).
 
     Up to 0.2.2 the stitch dropped a fixed 50 frames per later window, as if a
     30 s window gave 1500 frames; it gives 1499, so the timeline lost 20 ms
@@ -130,50 +159,67 @@ def extract_wavlm(model, waveform: torch.Tensor, layer: int = 23,
     Since 0.2.5 `lead_pad_samples` of silence (0.24 s) go in front of the audio
     and their frames are dropped from the result, so frame 0 is still the
     recording's first 10 ms; see LEAD_PAD_SAMPLES. Pass 0 for 0.2.4 behaviour.
+
+    Args:
+      model: WavLM model from `load_wavlm`.
+      waveforms: (1, N) float tensors at 16 kHz.
+      layer: index into WavLM's `hidden_states`.
+      device: device for WavLM and the stitched features.
+      batch_seconds: padded audio per forward pass; tune to memory.
+      return_torch: return tensors on `device` instead of numpy arrays.
+      lead_pad_samples: silence prepended to each recording and dropped from
+        its features afterwards, see `LEAD_PAD_SAMPLES`. 0 disables it.
+
+    Returns:
+      One (T_10ms, D) float32 array (or tensor) per waveform, in input order.
     """
     if lead_pad_samples % HOP:
         raise ValueError(f"lead_pad_samples must be a multiple of {HOP}")
-    if lead_pad_samples:
-        waveform = torch.cat(
-            [waveform.new_zeros((waveform.shape[0], lead_pad_samples)), waveform], dim=1)
-    sr = 16_000
-    num_samples = waveform.shape[1]
-    max_samples = MAX_AUDIO_SECONDS * sr
-    overlap_samples = BATCH_OVERLAP_SECONDS * sr
+    max_samples = MAX_AUDIO_SECONDS * 16_000
+    windows: list[torch.Tensor] = []
+    utt_starts: list[list[int]] = []
+    for waveform in waveforms:
+        if lead_pad_samples:
+            waveform = torch.cat(
+                [waveform.new_zeros((waveform.shape[0], lead_pad_samples)), waveform], dim=1)
+        starts = window_starts(waveform.shape[1])
+        utt_starts.append(starts)
+        for start in starts:
+            windows.append(waveform[0, start:start + max_samples])
 
-    starts = [0]
-    if num_samples > max_samples:
-        while starts[-1] + max_samples < num_samples:
-            starts.append(starts[-1] + max_samples - overlap_samples)
-    chunks = [waveform[:, start:start + max_samples] for start in starts]
-
+    lengths = [len(w) for w in windows]
     model_dtype = next(model.parameters()).dtype
-    full = [c for c in chunks if c.shape[1] == max_samples]
-    all_feats: list[torch.Tensor] = [None] * len(chunks)  # type: ignore
+    window_feats: list[torch.Tensor] = [None] * len(windows)  # type: ignore
     with torch.no_grad():
-        for b0 in range(0, len(full), batch_size):
-            batch = torch.cat(full[b0:b0 + batch_size], dim=0)
-            batch = batch.to(device=device, dtype=model_dtype)
-            out = model(batch, output_hidden_states=True)
-            hs = out.hidden_states[layer].float()
-            for j in range(hs.shape[0]):
-                all_feats[b0 + j] = hs[j]
-        for i, c in enumerate(chunks):
-            if all_feats[i] is None:
-                out = model(c.to(device=device, dtype=model_dtype),
-                            output_hidden_states=True)
-                all_feats[i] = out.hidden_states[layer][0].float()
+        for batch in _pack_windows(lengths, round(batch_seconds * 16_000)):
+            width = lengths[batch[0]]
+            audio = torch.zeros((len(batch), width), dtype=model_dtype, device=device)
+            mask = torch.zeros((len(batch), width), dtype=torch.long, device=device)
+            for row, i in enumerate(batch):
+                audio[row, :lengths[i]] = windows[i].to(device=device, dtype=model_dtype)
+                mask[row, :lengths[i]] = 1
+            # Unpadded batches go without a mask: identical output, and HF's
+            # masked attention path raises a torch deprecation warning per call.
+            if all(lengths[i] == width for i in batch):
+                mask = None
+            out = model(audio, attention_mask=mask, output_hidden_states=True)
+            hidden = out.hidden_states[layer].float()
+            for row, i in enumerate(batch):
+                window_feats[i] = hidden[row, :wavlm_frames(lengths[i])]
 
-    feats_20ms = stitch_windows(starts, all_feats)
-
-    feats_10ms = torch.nn.functional.interpolate(
-        feats_20ms.T.unsqueeze(0), scale_factor=2,
-        mode="linear", align_corners=False,
-    ).squeeze(0).T
-    feats_10ms = feats_10ms[lead_pad_samples // (HOP // 2):]
-    if return_torch:
-        return feats_10ms.float()
-    return feats_10ms.cpu().numpy().astype(np.float32)
+    results = []
+    first = 0
+    for starts in utt_starts:
+        feats_20ms = stitch_windows(starts, window_feats[first:first + len(starts)])
+        first += len(starts)
+        feats_10ms = torch.nn.functional.interpolate(
+            feats_20ms.T.unsqueeze(0), scale_factor=2,
+            mode="linear", align_corners=False,
+        ).squeeze(0).T
+        feats_10ms = feats_10ms[lead_pad_samples // (HOP // 2):].float()
+        results.append(feats_10ms if return_torch
+                       else feats_10ms.cpu().numpy().astype(np.float32))
+    return results
 
 
 def splice(feats: np.ndarray, context: int) -> np.ndarray:

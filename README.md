@@ -217,7 +217,7 @@ set of ablations, and how the models are trained are in the paper.
 | `Aligner(pro=True)` | Noise-robust model |
 | `Aligner(device="cuda" / "cpu")` | Device selection (auto by default) |
 | `Aligner(precision="fp32")` | WavLM in fp32 instead of fp16; bit-exact parity with the reference implementation (fp16 moves ≤30 ms on ~0.5% of word boundaries) |
-| `Aligner(wavlm_batch=16)` | Batch size for the 30 s WavLM windows on long audio (tune to VRAM) |
+| `Aligner(wavlm_batch_seconds=480)` | Pack this much padded audio per WavLM forward pass (tune to VRAM) |
 | `aligner.align_features(feats, text)` | Re-align a transcript against cached features (decode is ~6 ms per 3.5 s utterance) |
 | `w.confidence` | 0-1 per word: how well the audio under the word fits it. Low values point at transcript errors and at words displaced by untranscribed speech next to them (see below) |
 | `result.events` | Just the filler / laughter / cut-off tokens |

@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
+
+# Highest `meta.json` format this code reads. Version 2 adds `lexicon`
+# (character or lexicon pronunciations) and transition scales; version 1 models
+# are the published models (no `lexicon`, all scales 1.0).
+FORMAT_VERSION = 2
 
 
 def resolve_model_dir(model: str | Path) -> Path:
@@ -36,6 +42,17 @@ class NyraModel:
         model_dir = resolve_model_dir(model_dir)
         self.dir = model_dir
         self.meta = json.loads((model_dir / "meta.json").read_text())
+        version = self.meta.get("format_version", 1)
+        if version > FORMAT_VERSION:
+            raise ValueError(
+                f"model format {version} is newer than this nyra-align "
+                f"supports ({FORMAT_VERSION}); upgrade nyra-align")
+        # `mode` is "chars" (words spelled by `nyra_align.chars`) or "lexicon"
+        # (`lexicon.txt`); None for the published models, whose lexicon has
+        # their own text rules (see `Aligner`)
+        self.lexicon_config: dict | None = self.meta.get("lexicon")
+        self.transition_scale = float(self.meta.get("transition_scale", 1.0))
+        self.self_loop_scale = float(self.meta.get("self_loop_scale", 1.0))
         npz = np.load(model_dir / "model.npz")
         self.arrays = {k: npz[k] for k in npz.files}
 
@@ -74,15 +91,18 @@ class NyraModel:
             for p in entry["phones"]:
                 self.topo[p] = states
 
-        # Lexicon: word -> list of pronunciations (each a list of phone names)
+        # Lexicon: word -> list of pronunciations (each a list of phone names);
+        # a phone map (espeak IPA -> model phones) enables G2P for OOV words
         self.lexicon: dict[str, list[list[str]]] = {}
-        for line in (model_dir / "lexicon.txt").read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                self.lexicon.setdefault(parts[0], []).append(parts[1:])
-
-        self.phone_map = json.loads((model_dir / "phone_map.json").read_text())
-        self.sound_tags: dict[str, str] = self.meta["sound_tags"]
+        if self.lexicon_config is None or self.lexicon_config["mode"] == "lexicon":
+            for line in (model_dir / "lexicon.txt").read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    self.lexicon.setdefault(parts[0], []).append(parts[1:])
+        phone_map_path = model_dir / "phone_map.json"
+        self.phone_map: dict | None = (json.loads(phone_map_path.read_text())
+                                       if phone_map_path.exists() else None)
+        self.sound_tags: dict[str, str] = self.meta.get("sound_tags", {})
 
         self.frame_shift = float(self.meta["frame_shift"])
         self.acoustic_scale = float(self.meta["acoustic_scale"])
@@ -112,20 +132,33 @@ class NyraModel:
                        pdf: int) -> tuple[int, float, float]:
         """(tstate, self_loop_cost, forward_cost) for one HMM state.
 
-        Costs are -log transition probability (trained values from the model,
-        applied with scale 1.0 exactly like gmm-align-compiled defaults).
+        Costs are the trained -log transition probabilities, scaled as in
+        Kaldi's `GetScaledTransitionLogProb` (`gmm-align-compiled
+        --transition-scale --self-loop-scale`): the self-loop by
+        `self_loop_scale`; the forward arc by `self_loop_scale` for the
+        probability of leaving the state and `transition_scale` for the choice
+        among forward arcs, which is certain with a single forward arc.
         """
         ts = self.tstate_index[(phone, hmm_state, pdf)]
         first_tid = int(self.state2id[ts + 1])
         transitions = self.topo[phone][hmm_state][1]
-        self_cost = fwd_cost = None
-        for idx, (dest, _prob) in enumerate(transitions):
-            cost = -float(self.log_probs[first_tid + idx])
-            if dest == hmm_state:
-                self_cost = cost
-            else:
-                fwd_cost = cost
-        if self_cost is None or fwd_cost is None:
+        if len(transitions) != 2:
             raise ValueError(
                 f"unsupported topology for phone {phone} state {hmm_state}")
-        return ts, self_cost, fwd_cost
+        log_self = log_fwd = None
+        for idx, (dest, _prob) in enumerate(transitions):
+            log_prob = float(self.log_probs[first_tid + idx])
+            if dest == hmm_state:
+                log_self = log_prob
+            else:
+                log_fwd = log_prob
+        if log_self is None or log_fwd is None:
+            raise ValueError(
+                f"unsupported topology for phone {phone} state {hmm_state}")
+        # s * log_leave + t * (log_fwd - log_leave), which is `t * log_fwd`
+        # exactly when both scales are equal
+        fwd_cost = -self.transition_scale * log_fwd
+        if self.self_loop_scale != self.transition_scale:
+            log_leave = math.log1p(-math.exp(log_self))
+            fwd_cost -= (self.self_loop_scale - self.transition_scale) * log_leave
+        return ts, -self.self_loop_scale * log_self, fwd_cost

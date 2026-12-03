@@ -139,6 +139,38 @@ result.to_textgrid("interview.TextGrid")
 Only English is available at the moment; `Aligner(language="de")` raises
 `NotImplementedError`.
 
+### Models from Kaldi
+
+`nyra-align-export --model-src kaldi` converts a Kaldi LDA+MLLT triphone model
+trained on nyra's WavLM features (e.g. the output of `steps/train_lda_mllt.sh`)
+into a model directory for `Aligner("path/to/model")`:
+
+```bash
+nyra-align-export --model-src kaldi --model-dir exp/tri2 --lang-dir data/lang \
+    --feats-config data/train/feats_config.json --pron-src chars --out my_model
+```
+
+Transcripts are split and normalised with `nyra_align.chars`, and `--pron-src`
+sets how words get their phones:
+
+- `chars`: the phones are characters, and each word is spelled out; words with
+  characters outside the model's inventory (digits, symbols) align as the lang
+  dir's OOV word.
+- `lexicon`: words are looked up in the lang dir's lexicon. With `--phone-map`
+  (espeak IPA -> model phones, plus `--espeak-language`), words missing from it
+  are pronounced with espeak; words without a pronunciation align as the OOV
+  word.
+
+The export checks that the model has a linear topology for every phone, no
+word-position-dependent phones, mean and variance CMVN and no fMLLR, and that
+the OOV word has a single-phone pronunciation.  It records Kaldi's training
+transition and self-loop scales and single optional silence between words, so
+nyra decodes the same graph as `gmm-align-compiled`.  `--beam-ladder` sets the
+decoding beams as `beam,retry` pairs, tried in order until one reaches the end
+of the utterance.  A beam that reaches the end can still have pruned the best
+path, so a model whose alignments are sensitive to the beam needs a wider first
+beam.
+
 ## Performance
 
 Mean absolute word-boundary error on **Buckeye** (conversational English,

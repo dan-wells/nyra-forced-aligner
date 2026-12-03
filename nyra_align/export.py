@@ -1,7 +1,8 @@
 """Export a trained Kaldi GMM-HMM aligner into the portable nyra-align format.
 
-This is the ONLY place Kaldi binaries are used (gmm-copy / copy-tree, to dump
-the binary model/tree as text). The output directory is self-contained:
+This is the ONLY place Kaldi binaries are used (gmm-copy / copy-tree /
+copy-matrix, to dump binary files as text). The output directory is
+self-contained:
 
     model.npz        gmm params, transition model, triphone->pdf table,
                      feature-projection matrices
@@ -9,24 +10,51 @@ the binary model/tree as text). The output directory is self-contained:
     lexicon.txt      word -> canonical phones (training + eval-extended)
     phone_map.json   espeak IPA -> canonical phone mapping (G2P at inference)
 
+`--model-src` names the training pipeline:
+
+  * nyra: the training layout of the published models (`--model-dir` with
+    `tri/`, `lang/`, `lda/`, optional `pca/` and `metadata.json`), exported
+    exactly as published: lexicon with espeak G2P under the published text
+    rules;
+  * kaldi: a standard Kaldi LDA(+MLLT) model directory (e.g. from
+    `steps/train_lda_mllt.sh`) with its lang dir and feature settings. With
+    `--pron-src chars`, words are spelled by `nyra_align.chars`; with
+    `--pron-src lexicon`, they are looked up in the lang dir's lexicon after
+    `nyra_align.chars` normalization, with espeak G2P for OOV words if
+    `--phone-map` is given.
+
 Usage:
-    nyra-align-export --model-dir .../models/wavlm_extra_evalext \
+    nyra-align-export --model-dir .../models/wavlm_extra_evalext \\
         --out /path/to/nyra-model-en [--kaldi-bin /path/to/kaldi/bin]
+    nyra-align-export --model-src kaldi --model-dir exp/tri2 --lang-dir data/lang \\
+        --feats-config data/train_wavlm/feats_config.json --pron-src chars \\
+        --out nyra_model
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
+import re
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
-from .kaldi_text import parse_mdl, parse_tree
+from . import chars
+from .kaldi_text import TransitionModel, parse_mdl, parse_tree
+from .model import FORMAT_VERSION
 
 DEFAULT_KALDI_BIN = "/home/ubuntu/miniconda3/envs/aligner/bin"
+
+# Kaldi training `scale_opts` (steps/train_*.sh, steps/align_si.sh)
+KALDI_ACOUSTIC_SCALE = 0.1
+KALDI_TRANSITION_SCALE = 1.0
+KALDI_SELF_LOOP_SCALE = 0.1
+
+BEAM_LADDER = [[40, 160], [100, 400], [2000, 40000]]
 
 # espeak misreads these; hand-crafted pronunciations in training conventions
 # (mirrors evaluation/extend_eval_lexicon.py).
@@ -38,14 +66,14 @@ MANUAL_PRONS = {
 }
 
 
-def _run_text_dump(binary: str, args: list[str], kaldi_bin: str) -> str:
-    import os
-    env = {**os.environ,
-           "PATH": f"{kaldi_bin}:{os.environ.get('PATH', '')}",
-           "LD_LIBRARY_PATH": f"{Path(kaldi_bin).parent}/lib:"
-                              f"{os.environ.get('LD_LIBRARY_PATH', '')}"}
-    res = subprocess.run([f"{kaldi_bin}/{binary}", *args],
-                         capture_output=True, text=True, env=env)
+def _run_text_dump(binary: str, args: list[str], kaldi_bin: str | None) -> str:
+    """Run a Kaldi binary from `kaldi_bin` (or PATH if None), return stdout."""
+    env = dict(os.environ)
+    if kaldi_bin is not None:
+        env["PATH"] = f"{kaldi_bin}:{env.get('PATH', '')}"
+        env["LD_LIBRARY_PATH"] = (f"{Path(kaldi_bin).parent}/lib:"
+                                  f"{env.get('LD_LIBRARY_PATH', '')}")
+    res = subprocess.run([binary, *args], capture_output=True, text=True, env=env)
     if res.returncode != 0:
         raise RuntimeError(f"{binary} failed:\n{res.stderr[:2000]}")
     return res.stdout
@@ -62,32 +90,24 @@ def _load_phones(lang_dir: Path) -> tuple[dict[str, int], list[str]]:
     return phone_to_id, real
 
 
-def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str,
-                 phone_map_path: Path | None = None) -> Path:
-    model_dir = Path(model_dir)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    lang_dir = model_dir / "lang"
-    tri_dir = model_dir / "tri"
-    metadata = json.loads((model_dir / "metadata.json").read_text())
+def _acoustic_arrays(mdl: Path, tree_path: Path, lang_dir: Path,
+                     kaldi_bin: str | None
+                     ) -> tuple[dict[str, np.ndarray], TransitionModel, dict[str, int], int]:
+    """GMM, transition and triphone->pdf arrays of a Kaldi model.
 
-    # ---- transition model + GMMs -----------------------------------------
-    mdl_text = _run_text_dump(
-        "gmm-copy", ["--binary=false", str(tri_dir / "final.mdl"), "-"],
-        kaldi_bin)
-    tm, gmms = parse_mdl(mdl_text)
+    Returns:
+      (arrays for model.npz, transition model, phone -> id, number of pdfs).
+    """
+    tm, gmms = parse_mdl(_run_text_dump(
+        "gmm-copy", ["--binary=false", str(mdl), "-"], kaldi_bin))
 
     pdf_offsets = np.zeros(len(gmms) + 1, dtype=np.int64)
     for i, g in enumerate(gmms):
         pdf_offsets[i + 1] = pdf_offsets[i] + len(g.gconsts)
-    gconsts = np.concatenate([g.gconsts for g in gmms]).astype(np.float32)
-    miv = np.vstack([g.means_invvars for g in gmms]).astype(np.float32)
-    inv_vars = np.vstack([g.inv_vars for g in gmms]).astype(np.float32)
 
-    # ---- decision tree -> dense (l, c, r, pdf_class) table ----------------
-    tree_text = _run_text_dump(
-        "copy-tree", ["--binary=false", str(tri_dir / "tree"), "-"], kaldi_bin)
-    tree = parse_tree(tree_text)
+    # decision tree -> dense (l, c, r, pdf_class) table
+    tree = parse_tree(_run_text_dump(
+        "copy-tree", ["--binary=false", str(tree_path), "-"], kaldi_bin))
     if tree.context_width != 3 or tree.central_position != 1:
         raise ValueError("only triphone trees (N=3, P=1) supported")
 
@@ -107,17 +127,48 @@ def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str,
                     if pdf is not None:
                         pdf_table[l, c, r, s] = pdf
 
-    # ---- transition-state lookup ------------------------------------------
-    tuples = np.asarray(tm.tuples, dtype=np.int32)          # (n_tstates, 4)
-    state2id = tm.state2id.astype(np.int64)
-    log_probs = tm.log_probs.astype(np.float32)
+    arrays = dict(
+        gconsts=np.concatenate([g.gconsts for g in gmms]).astype(np.float32),
+        means_invvars=np.vstack([g.means_invvars for g in gmms]).astype(np.float32),
+        inv_vars=np.vstack([g.inv_vars for g in gmms]).astype(np.float32),
+        pdf_offsets=pdf_offsets, pdf_table=pdf_table,
+        tuples=np.asarray(tm.tuples, dtype=np.int32),          # (n_tstates, 4)
+        state2id=tm.state2id.astype(np.int64),
+        log_probs=tm.log_probs.astype(np.float32),
+    )
+    return arrays, tm, phone_to_id, len(gmms)
+
+
+def _topology_json(tm: TransitionModel) -> list[dict]:
+    return [
+        {"phones": e.phones,
+         "states": [{"pdf_class": pc, "transitions": tr} for pc, tr in e.states]}
+        for e in tm.topology
+    ]
+
+
+def _check_chain_dim(chain: list[dict], arrays: dict[str, np.ndarray]) -> None:
+    dim = arrays["means_invvars"].shape[1]
+    if chain[-1]["op"] == "linear":
+        last_out = arrays[chain[-1]["W"]].shape[0]
+        if last_out != dim:
+            raise ValueError(f"chain output {last_out} != GMM dim {dim}")
+
+
+def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str | None,
+                 phone_map_path: Path | None = None) -> Path:
+    """Export a model in the nyra training layout (espeak lexicon)."""
+    model_dir = Path(model_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lang_dir = model_dir / "lang"
+    tri_dir = model_dir / "tri"
+    metadata = json.loads((model_dir / "metadata.json").read_text())
+
+    arrays, tm, phone_to_id, num_pdfs = _acoustic_arrays(
+        tri_dir / "final.mdl", tri_dir / "tree", lang_dir, kaldi_bin)
 
     # ---- feature transforms -----------------------------------------------
-    arrays: dict[str, np.ndarray] = dict(
-        gconsts=gconsts, means_invvars=miv, inv_vars=inv_vars,
-        pdf_offsets=pdf_offsets, pdf_table=pdf_table,
-        tuples=tuples, state2id=state2id, log_probs=log_probs,
-    )
     chain: list[dict] = []
 
     pca_path = model_dir / "pca" / "pca.pkl"
@@ -161,12 +212,7 @@ def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str,
         arrays["mllt_b"] = np.zeros(mllt.shape[0], dtype=np.float32)
         chain.append({"op": "linear", "W": "mllt_W", "b": "mllt_b"})
 
-    dim = miv.shape[1]
-    if chain[-1]["op"] == "linear":
-        last_out = arrays[chain[-1]["W"]].shape[0]
-        if last_out != dim:
-            raise ValueError(f"chain output {last_out} != GMM dim {dim}")
-
+    _check_chain_dim(chain, arrays)
     np.savez_compressed(out_dir / "model.npz", **arrays)
 
     # ---- lexicon + phone map ----------------------------------------------
@@ -182,27 +228,21 @@ def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str,
         json.dumps(phone_map, indent=1, ensure_ascii=False))
 
     # ---- topology + meta ----------------------------------------------------
-    topo_json = [
-        {"phones": e.phones,
-         "states": [{"pdf_class": pc, "transitions": tr} for pc, tr in e.states]}
-        for e in tm.topology
-    ]
-    silence_phone = "SIL"
     meta = {
         "format_version": 1,
         "source_model": str(model_dir),
         "variant": metadata.get("variant"),
         "frame_shift": metadata.get("frame_shift_ms", 10) / 1000.0,
-        "acoustic_scale": 0.1,
-        "beam_ladder": [[40, 160], [100, 400], [2000, 40000]],
+        "acoustic_scale": KALDI_ACOUSTIC_SCALE,
+        "beam_ladder": BEAM_LADDER,
         "wavlm_model": "microsoft/wavlm-large",
         "wavlm_layer": 23,
         "sample_rate": 16000,
         "feature_chain": chain,
         "phones": {p: i for p, i in phone_to_id.items()},
-        "silence_phone": silence_phone,
-        "topology": topo_json,
-        "num_pdfs": len(gmms),
+        "silence_phone": "SIL",
+        "topology": _topology_json(tm),
+        "num_pdfs": num_pdfs,
         "espeak": {"language": "en-us", "with_stress": False},
         "sound_tags": {
             "[UH]": "FUH", "[UM]": "FUM", "[laughter]": "LAU",
@@ -213,21 +253,230 @@ def export_model(model_dir: Path, out_dir: Path, kaldi_bin: str,
         },
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
-    print(f"exported {len(gmms)} pdfs, {len(tuples)} transition-states, "
+    print(f"exported {num_pdfs} pdfs, {len(arrays['tuples'])} transition-states, "
           f"{len(lex_lines)} lexicon entries -> {out_dir}")
     return out_dir
 
 
+def _read_kaldi_matrix(path: Path, kaldi_bin: str | None) -> np.ndarray:
+    text = _run_text_dump("copy-matrix", ["--binary=false", str(path), "-"], kaldi_bin)
+    rows = [line.replace("[", " ").replace("]", " ").split()
+            for line in text.splitlines()]
+    return np.asarray([row for row in rows if row], dtype=np.float64)
+
+
+def _check_kaldi_model(model_dir: Path, lang_dir: Path, tm: TransitionModel,
+                       phone_to_id: dict[str, int]) -> None:
+    """Reject Kaldi models whose features or graph nyra cannot reproduce."""
+    if list(model_dir.glob("trans.*")):
+        raise ValueError(f"{model_dir} has fMLLR transforms (SAT); nyra cannot apply them")
+    cmvn_opts = (model_dir / "cmvn_opts").read_text().split()
+    if "--norm-vars=true" not in cmvn_opts:
+        raise ValueError(f"nyra applies mean and variance CMVN; {model_dir}/cmvn_opts "
+                         f"is {' '.join(cmvn_opts)!r}")
+    if (lang_dir / "phones" / "word_boundary.txt").exists():
+        raise ValueError(f"{lang_dir} has word-position-dependent phones")
+    for entry in tm.topology:
+        for state, (_pdf_class, transitions) in enumerate(entry.states):
+            if sorted(dest for dest, _prob in transitions) != [state, state + 1]:
+                raise ValueError(
+                    f"phones {entry.phones}: state {state} is not linear "
+                    f"(one self-loop and one forward transition)")
+
+
+def _read_lexicon(lang_dir: Path) -> dict[str, list[list[str]]]:
+    """Word -> pronunciations from the lang dir's `phones/align_lexicon.txt`.
+
+    Its lines are `word word phones...` (the format of
+    `lattice-align-words-lexicon`); the optional-silence entry `<eps>` is
+    dropped.
+    """
+    lexicon: dict[str, list[list[str]]] = {}
+    for line in (lang_dir / "phones" / "align_lexicon.txt").read_text().splitlines():
+        word, _word, *phones = line.split()
+        if word != "<eps>":
+            lexicon.setdefault(word, []).append(phones)
+    return lexicon
+
+
+def _splice_context(model_dir: Path) -> int:
+    opts = dict(re.findall(r"--(left|right)-context=(\d+)",
+                           (model_dir / "splice_opts").read_text()))
+    left, right = int(opts.get("left", 4)), int(opts.get("right", 4))
+    if left != right:
+        raise ValueError(f"asymmetric splice context {left}/{right}")
+    return left
+
+
+def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: Path,
+                 kaldi_bin: str | None, pron_src: str,
+                 beam_ladder: list[list[int]] | None = None, phone_map: Path | None = None,
+                 espeak_language: str = "en-us", espeak_with_stress: bool = False,
+                 language: str = "en") -> Path:
+    """Export a Kaldi LDA(+MLLT) model.
+
+    Args:
+      model_dir: `steps/train_lda_mllt.sh` output (`final.mdl`, `tree`,
+        `final.mat`, `splice_opts`, `cmvn_opts`).
+      lang_dir: the lang dir the model was trained with.
+      feats_config: `feats_config.json` written with the training features.
+      out_dir: output model directory.
+      kaldi_bin: directory with the Kaldi binaries, or None to use PATH.
+      pron_src: "chars" (non-silence phones are the character inventory) or
+        "lexicon" (the lang dir's lexicon).
+      beam_ladder: (beam, retry beam) pairs, tried in order until one
+        succeeds; None for the published models' beams.
+      phone_map: espeak IPA -> model phone mapping, enabling G2P for OOV
+        words (lexicon only).
+      espeak_language: espeak voice for G2P.
+      espeak_with_stress: whether the phone map expects stress marks.
+      language: language code recorded in `meta.json`.
+    """
+    model_dir, lang_dir, out_dir = Path(model_dir), Path(lang_dir), Path(out_dir)
+    if phone_map is not None and pron_src != "lexicon":
+        raise ValueError("a phone map needs --pron-src lexicon")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    feats = json.loads(Path(feats_config).read_text())
+
+    arrays, tm, phone_to_id, num_pdfs = _acoustic_arrays(
+        model_dir / "final.mdl", model_dir / "tree", lang_dir, kaldi_bin)
+    _check_kaldi_model(model_dir, lang_dir, tm, phone_to_id)
+
+    # Kaldi's feature pipeline: apply-cmvn --norm-vars=true | splice-feats |
+    # transform-feats final.mat (an extra column is the offset)
+    chain: list[dict] = [{"op": "cmvn"}]
+    context = _splice_context(model_dir)
+    if context:
+        chain.append({"op": "splice", "context": context})
+    transform = _read_kaldi_matrix(model_dir / "final.mat", kaldi_bin)
+    in_dim = feats["dim"] * (2 * context + 1)
+    if transform.shape[1] == in_dim + 1:
+        transform, offset = transform[:, :-1], transform[:, -1]
+    elif transform.shape[1] == in_dim:
+        offset = np.zeros(transform.shape[0])
+    else:
+        raise ValueError(f"final.mat is {transform.shape}, expected input dim {in_dim}")
+    arrays["lda_W"] = transform.astype(np.float32)
+    arrays["lda_b"] = offset.astype(np.float32)
+    chain.append({"op": "linear", "W": "lda_W", "b": "lda_b"})
+    _check_chain_dim(chain, arrays)
+    np.savez_compressed(out_dir / "model.npz", **arrays)
+
+    lexicon = _read_lexicon(lang_dir)
+    unk_word = (lang_dir / "oov.txt").read_text().strip()
+    unk_prons = lexicon.get(unk_word, [])
+    if len(unk_prons) != 1 or len(unk_prons[0]) != 1:
+        raise ValueError(f"expected the OOV word {unk_word} to have one single-phone "
+                         f"pronunciation, got {unk_prons}")
+    lexicon_config = {"mode": pron_src, "normalizer": chars.NORMALIZER,
+                      "unk_word": unk_word, "unk_phone": unk_prons[0][0]}
+    if pron_src == "chars":
+        lexicon_config["inventory"] = (
+            lang_dir / "phones" / "nonsilence.txt").read_text().split()
+        summary = f"{len(lexicon_config['inventory'])} characters"
+    else:
+        (out_dir / "lexicon.txt").write_text("".join(
+            f"{word} {' '.join(pron)}\n"
+            for word, prons in lexicon.items() for pron in prons))
+        summary = f"{len(lexicon)} lexicon words"
+    meta = {
+        "format_version": FORMAT_VERSION,
+        "source_model": str(model_dir.resolve()),
+        "language": language,
+        "frame_shift": feats["frame_shift"],
+        "acoustic_scale": KALDI_ACOUSTIC_SCALE,
+        "transition_scale": KALDI_TRANSITION_SCALE,
+        "self_loop_scale": KALDI_SELF_LOOP_SCALE,
+        "beam_ladder": beam_ladder if beam_ladder is not None else BEAM_LADDER,
+        "wavlm_model": feats["wavlm_model"],
+        "wavlm_layer": feats["wavlm_layer"],
+        "wavlm_precision": feats["wavlm_precision"],
+        "lead_pad_samples": feats["lead_pad_samples"],
+        "sample_rate": 16000,
+        "feature_chain": chain,
+        "phones": phone_to_id,
+        "silence_phone": (lang_dir / "phones" / "optional_silence.txt").read_text().strip(),
+        "optional_silence": "once",
+        "topology": _topology_json(tm),
+        "num_pdfs": num_pdfs,
+        "lexicon": lexicon_config,
+    }
+    if phone_map is not None:
+        mapping = json.loads(Path(phone_map).read_text())
+        if "ipa_to_canonical" not in mapping:
+            raise ValueError(f"{phone_map} has no ipa_to_canonical mapping")
+        (out_dir / "phone_map.json").write_text(
+            json.dumps(mapping, indent=1, ensure_ascii=False))
+        meta["espeak"] = {"language": espeak_language, "with_stress": espeak_with_stress}
+        summary += ", espeak G2P"
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=1))
+    print(f"exported {num_pdfs} pdfs, {len(arrays['tuples'])} transition-states, "
+          f"{summary} -> {out_dir}")
+    return out_dir
+
+
+def _beam_pair(value: str) -> list[int]:
+    """Parse a `beam,retry` pair of `--beam-ladder`."""
+    try:
+        beam, retry = (int(part) for part in value.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected BEAM,RETRY integers, got {value!r}")
+    return [beam, retry]
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=type('', (
+            argparse.ArgumentDefaultsHelpFormatter,
+            argparse.RawDescriptionHelpFormatter,
+        ), {}))
+    ap.add_argument("--model-src", choices=["nyra", "kaldi"], default="nyra",
+                    help="training pipeline of the model")
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--kaldi-bin", default=DEFAULT_KALDI_BIN)
-    ap.add_argument("--phone-map", default=None)
+    ap.add_argument("--kaldi-bin", default=None,
+                    help=f"Kaldi binaries directory (default: PATH; nyra default: "
+                    f"{DEFAULT_KALDI_BIN})")
+    ap.add_argument("--phone-map", default=None,
+                    help="espeak IPA -> model phone mapping; enables G2P for lexicon models")
+    ap.add_argument("--lang-dir", default=None, help="Kaldi lang dir")
+    ap.add_argument("--feats-config", default=None,
+                    help="feats_config.json of the training features")
+    ap.add_argument("--pron-src", choices=["lexicon", "chars"], default=None,
+                    help="whether to get pronunciations from a lexicon file or by "
+                    "splitting words into characters")
+    ap.add_argument("--beam-ladder", type=_beam_pair, nargs="+", default=None,
+                    metavar="BEAM,RETRY",
+                    help="decoding beam/retry-beam pairs, tried in order until one succeeds")
+    ap.add_argument("--espeak-language", default=None,
+                    help="espeak voice for G2P (default en-us)")
+    ap.add_argument("--espeak-with-stress", choices=["true", "false"], default=None,
+                    help="whether the phone map expects stress marks (default false)")
+    ap.add_argument("--language", default=None,
+                    help="model language code for meta.json (default en)")
     args = ap.parse_args()
-    export_model(Path(args.model_dir), Path(args.out), args.kaldi_bin,
-                 Path(args.phone_map) if args.phone_map else None)
 
+    if args.model_src == "kaldi":
+        if not args.lang_dir or not args.feats_config or not args.pron_src:
+            ap.error("--model-src kaldi needs --lang-dir, --feats-config and --pron-src")
+        if (args.espeak_language or args.espeak_with_stress) and not args.phone_map:
+            ap.error("--espeak-language and --espeak-with-stress need --phone-map")
+        export_kaldi(Path(args.model_dir), Path(args.lang_dir), Path(args.feats_config),
+                     Path(args.out), args.kaldi_bin, args.pron_src, args.beam_ladder,
+                     Path(args.phone_map) if args.phone_map else None,
+                     args.espeak_language or "en-us", args.espeak_with_stress == "true",
+                     args.language or "en")
+    else:
+        kaldi_only = [f"--{name.replace('_', '-')}" for name in
+                      ("lang_dir", "feats_config", "pron_src", "beam_ladder", "espeak_language",
+                       "espeak_with_stress", "language")
+                      if getattr(args, name) is not None]
+        if kaldi_only:
+            ap.error(f"options for --model-src kaldi only: {' '.join(kaldi_only)}")
+        export_model(Path(args.model_dir), Path(args.out),
+                     args.kaldi_bin or DEFAULT_KALDI_BIN,
+                     Path(args.phone_map) if args.phone_map else None)
 
 if __name__ == "__main__":
     main()

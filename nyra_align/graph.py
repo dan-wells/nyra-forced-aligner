@@ -6,8 +6,10 @@ with a linear word acceptor and the triphone context/H transducers:
 
   * words in the given order, each a linear chain of its pronunciation phones
     (alternative pronunciations become parallel branches);
-  * optional silence: at every word junction (including start and end) any
-    number of SIL passes is allowed (SIL self-loop on L's state 0);
+  * optional silence at every word junction (including start and end): any
+    number of SIL passes (SIL self-loop on L's state 0) when the model's
+    `optional_silence` is "repeat", or at most one, as in Kaldi's standard
+    lexicon FST, when it is "once";
   * full triphone context across junctions: the last phone of a word sees
     either SIL or the first phone of the next word as right context (and
     symmetrically for left contexts), exactly as Kaldi's C composition does;
@@ -91,25 +93,44 @@ def build_graph(tokens: list[Token], model: NyraModel,
     p2i = model.phone_to_id
     junction_ids = [p2i[p] for p in (junction_phones or [model.meta["silence_phone"]])]
     jcost = {p2i[p]: float(c) for p, c in (junction_costs or {}).items()}
+    once = model.meta.get("optional_silence", "repeat") == "once"
 
     # ---- phone lattice ----------------------------------------------------
     lat = _Lattice()
     lat._all = []
-    junctions = [lat.node()]
+
+    loop_nodes: list[int] = []
+
+    def junction(node: int) -> list[int]:
+        """Add optional non-speech at a junction; return the nodes from which
+        the next word may start (the junction, and after one pass if `once`)."""
+        if not once:
+            loop_nodes.append(node)
+            return [node]
+        after = lat.node()
+        for jp in junction_ids:
+            lat.arc(node, after, jp, -1)
+        return [node, after]
+
+    start_node = lat.node()
+    word_starts = junction(start_node)
     for tok in tokens:
         nxt = lat.node()
-        for pron in tok.prons:
-            ids = [p2i[p] for p in pron]
-            cur = junctions[-1]
-            for k, pid in enumerate(ids):
-                dst = nxt if k == len(ids) - 1 else lat.node()
-                lat.arc(cur, dst, pid, tok.index)
-                cur = dst
-        junctions.append(nxt)
-    for j in junctions:
+        for src in word_starts:
+            for pron in tok.prons:
+                ids = [p2i[p] for p in pron]
+                cur = src
+                for k, pid in enumerate(ids):
+                    dst = nxt if k == len(ids) - 1 else lat.node()
+                    lat.arc(cur, dst, pid, tok.index)
+                    cur = dst
+        word_starts = junction(nxt)
+    # Self-loops go after all word arcs: arc order fixes state order, and with
+    # it which of two equal-cost paths the decoder returns.
+    for node in loop_nodes:
         for jp in junction_ids:
-            lat.arc(j, j, jp, -1)       # optional non-speech, repeatable
-    start_node, end_node = junctions[0], junctions[-1]
+            lat.arc(node, node, jp, -1)     # repeatable
+    end_nodes = set(word_starts)
 
     # ---- delayed triphone expansion ----------------------------------------
     # Expanded node: (lattice_node_after_pending, left_phone, pending_arc_id).
@@ -156,7 +177,7 @@ def build_graph(tokens: list[Token], model: NyraModel,
                 seen.add(nkey)
                 stack.append(nkey)
         expanded[key] = out
-        if node == end_node:
+        if node in end_nodes:
             iid = new_instance(left, c_phone, 0, c_token)
             flush_of[key] = iid
 

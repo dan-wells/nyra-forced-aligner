@@ -4,8 +4,17 @@ Pure-Python inference path (no Kaldi):
   WavLM features -> model projection chain -> decode graph for the transcript
   -> GMM beam Viterbi (beam ladder) -> word/phone segments.
 
-OOV words are phonemized with espeak through the same mapping used to build
-the training lexicon, then added to a runtime lexicon cache.
+Words get their pronunciations in one of three ways:
+  * published models (no `meta.json` `lexicon`): lexicon lookup under the
+    published training text rules; OOV words are phonemized with espeak
+    through the same mapping used to build the training lexicon, and words
+    without a pronunciation are skipped;
+  * `lexicon.mode` chars: the phones are characters, and every word is spelled
+    with `nyra_align.chars`;
+  * `lexicon.mode` lexicon: words split and normalised with `nyra_align.chars`
+    are looked up in the model's lexicon, with espeak for OOV words when the
+    model has a phone map.
+In both `lexicon` modes, words without a pronunciation align as the OOV word.
 """
 
 from __future__ import annotations
@@ -16,11 +25,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from . import chars
 from .confidence import frame_log_likelihoods, word_confidence
 from .decoder import EmissionComputer, align_path, decode_with_ladder
 from .decoder_gpu import _emission_costs, viterbi_gpu
-from .features import (apply_chain, apply_chain_torch, extract_wavlm,
-                       load_audio, load_wavlm)
+from .features import (LEAD_PAD_SAMPLES, apply_chain, apply_chain_torch,
+                       extract_wavlm, load_audio, load_wavlm)
 
 try:
     from .decoder_jit import JitDecoder
@@ -49,14 +59,14 @@ def _norm_lang(language: str) -> str:
 def resolve_model(model: str | Path | None, language: str = "en",
                   pro: bool = False) -> str | Path:
     """Pick the published model for `language` unless an explicit model
-    (local dir or Hub id) is given. Only English is available so far."""
+    (local dir or Hub id) is given. Only English is published so far."""
+    if model is not None:
+        return model
     lang = _norm_lang(language)
     if lang not in DEFAULT_MODELS:
         raise NotImplementedError(
             f"language {language!r} is not supported yet; available: "
             f"{', '.join(SUPPORTED_LANGUAGES)}")
-    if model is not None:
-        return model
     return DEFAULT_MODELS[lang]["pro" if pro else "standard"]
 
 
@@ -71,14 +81,15 @@ class Aligner:
                    the published model for `language` (`pro=True` selects the
                    noise-robust variant). Private repos need `HF_TOKEN` or a
                    `huggingface-cli login`.
-        language:  alignment language; only 'en' is implemented so far
-                   (NotImplementedError otherwise).
+        language:  alignment language; must match the model's. Only 'en'
+                   has a published model (NotImplementedError otherwise).
         precision: 'fp16' | 'bf16' | 'fp32'. Defaults to fp16 on CUDA
                    (verified boundary-safe, ~2x faster WavLM), fp32 on CPU.
         """
         self.language = _norm_lang(language)
         self.model = NyraModel(resolve_model(model, language, pro))
-        model_lang = _norm_lang(self.model.meta.get("espeak", {}).get("language", "en"))
+        model_lang = _norm_lang(self.model.meta.get(
+            "language", self.model.meta.get("espeak", {}).get("language", "en")))
         if model_lang != self.language:
             raise NotImplementedError(
                 f"model is for {model_lang!r}, requested language {self.language!r}")
@@ -91,9 +102,16 @@ class Aligner:
         self.wavlm_batch_seconds = wavlm_batch_seconds
         self._wavlm = None
         self._all_pdfs = None
-        self.g2p = G2P(self.model.phone_map,
-                       language=self.model.meta["espeak"]["language"],
-                       with_stress=self.model.meta["espeak"]["with_stress"])
+        lexicon_config = self.model.lexicon_config
+        if lexicon_config is not None and lexicon_config["normalizer"] != chars.NORMALIZER:
+            raise ValueError(
+                f"model text rules {lexicon_config['normalizer']!r} differ from "
+                f"this nyra-align's {chars.NORMALIZER!r}")
+        self.g2p = None
+        if self.model.phone_map is not None:
+            self.g2p = G2P(self.model.phone_map,
+                           language=self.model.meta["espeak"]["language"],
+                           with_stress=self.model.meta["espeak"]["with_stress"])
         # runtime lexicon = model lexicon + espeak-extended entries
         self.lexicon = {w: list(prons)
                         for w, prons in self.model.lexicon.items()}
@@ -122,6 +140,8 @@ class Aligner:
         waveform = load_audio(audio)
         raw = extract_wavlm(self.wavlm, [waveform],
                             layer=self.model.meta["wavlm_layer"],
+                            lead_pad_samples=self.model.meta.get(
+                                "lead_pad_samples", LEAD_PAD_SAMPLES),
                             device=self.device,
                             batch_seconds=self.wavlm_batch_seconds,
                             return_torch=True)[0]
@@ -139,7 +159,57 @@ class Aligner:
     # -- transcript -----------------------------------------------------------
 
     def tokenize(self, text: str) -> tuple[list[Token], list[str]]:
-        """Map raw transcript tokens to lexicon forms; espeak the OOVs."""
+        """Map raw transcript tokens to lexicon forms.
+
+        Returns:
+          (tokens to align, raw tokens skipped as unpronounceable).
+        """
+        config = self.model.lexicon_config
+        if config is None:
+            return self._tokenize_published(text)
+        if config["mode"] == "chars":
+            return self._tokenize_chars(text), []
+        return self._tokenize_lexicon(text), []
+
+    def _tokenize_chars(self, text: str) -> list[Token]:
+        """Spell each word; unspellable words become the OOV word."""
+        config = self.model.lexicon_config
+        tokens: list[Token] = []
+        for word in chars.split_text(text).words:
+            spelling = chars.pronounce(word.form, config["inventory"])
+            if spelling is None:
+                tokens.append(self._unk_token(word.raw, len(tokens)))
+            else:
+                tokens.append(Token(word=word.form, original=word.raw,
+                                    prons=[spelling], index=len(tokens)))
+        return tokens
+
+    def _tokenize_lexicon(self, text: str) -> list[Token]:
+        """Look normalised words up in the lexicon, espeak the OOVs if possible;
+        words without a pronunciation become the OOV word."""
+        known_phones = set(self.model.phone_to_id)
+        tokens: list[Token] = []
+        for word in chars.split_text(text).words:
+            if word.form not in self.lexicon and self.g2p is not None:
+                pron = self.g2p.pronounce(word.form)
+                if pron and all(p in known_phones for p in pron):
+                    self.lexicon[word.form] = [pron]
+                    log.info("OOV %r -> espeak %s", word.raw, " ".join(pron))
+            if word.form in self.lexicon:
+                tokens.append(Token(word=word.form, original=word.raw,
+                                    prons=self.lexicon[word.form], index=len(tokens)))
+            else:
+                tokens.append(self._unk_token(word.raw, len(tokens)))
+        return tokens
+
+    def _unk_token(self, raw: str, index: int) -> Token:
+        config = self.model.lexicon_config
+        return Token(word=config["unk_word"], original=raw,
+                     prons=[[config["unk_phone"]]], index=index)
+
+    def _tokenize_published(self, text: str) -> tuple[list[Token], list[str]]:
+        """Look words up in the lexicon under the published text rules; espeak
+        the OOVs."""
         tokens: list[Token] = []
         skipped: list[str] = []
         known_phones = set(self.model.phone_to_id)

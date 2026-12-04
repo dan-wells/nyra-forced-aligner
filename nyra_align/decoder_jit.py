@@ -15,7 +15,8 @@ from numba import njit
 _INF = np.float32(np.inf)
 
 
-@njit(cache=True, fastmath=False)
+# `nogil` lets `Aligner.align_batch` decode in parallel threads
+@njit(cache=True, fastmath=False, nogil=True)
 def _decode(E, pdfc, self_cost, arc_start, a_dst, a_cost,
             starts, final_cost_dense, beam):
     T = E.shape[0]

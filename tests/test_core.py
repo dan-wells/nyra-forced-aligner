@@ -280,3 +280,42 @@ def test_batched_extraction_matches_one_recording_at_a_time():
     batches = _pack_windows([100, 300, 200, 50], batch_samples=600)
     assert batches == [[1, 2], [0, 3]]
     assert _pack_windows([700], batch_samples=600) == [[0]]
+
+
+class _TwoDimWavLM(_LocalWavLM):
+    """`_LocalWavLM` with the tiny model's two feature dimensions."""
+
+    def __call__(self, x, attention_mask=None, output_hidden_states=True):
+        import torch
+        from types import SimpleNamespace
+        windows = x.unfold(1, 400, 320)
+        frames = torch.cat([30 * windows.mean(-1, keepdim=True),
+                            10 * windows.std(-1, keepdim=True)], dim=-1)
+        return SimpleNamespace(hidden_states=[frames] * 24)
+
+
+@pytest.mark.parametrize("load_workers", [0, 2])
+def test_align_batch_matches_align(lexicon_model_dir, tmp_path, load_workers):
+    import soundfile as sf
+    from nyra_align import Aligner
+
+    rng = np.random.RandomState(0)
+    items = []
+    for i, seconds in enumerate([1.0, 2.5, 0.05, 1.7, 3.0]):
+        path = tmp_path / f"{i}.wav"
+        sf.write(path, 0.3 * rng.randn(round(seconds * 16_000)).astype(np.float32), 16_000)
+        items.append((str(path), "Ab, ba - ab"))
+    items.insert(2, (str(tmp_path / "missing.wav"), "ab"))
+    al = Aligner(lexicon_model_dir, device="cpu")
+    al._wavlm = _TwoDimWavLM()
+    results = dict(al.align_batch(items, group_seconds=2.0,
+                                  load_workers=load_workers, decode_workers=2))
+    assert sorted(results) == list(range(len(items)))
+    for index, (audio, text) in enumerate(items):
+        try:
+            expected = al.align(audio, text)
+        except Exception as error:                   # noqa: BLE001
+            assert type(results[index]) is type(error)
+            continue
+        assert results[index].positional() == expected.positional()
+    assert isinstance(results[2], RuntimeError) and isinstance(results[3], RuntimeError)

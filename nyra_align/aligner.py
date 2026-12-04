@@ -20,6 +20,12 @@ In both `lexicon` modes, words without a pronunciation align as the OOV word.
 from __future__ import annotations
 
 import logging
+import multiprocessing
+import os
+from collections import deque
+from collections.abc import Iterable, Iterator
+from concurrent.futures import (FIRST_COMPLETED, Future, ProcessPoolExecutor,
+                                ThreadPoolExecutor, wait)
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +56,11 @@ DEFAULT_MODELS: dict[str, dict[str, str]] = {
            "pro": "nyralabs/nyra_forced_aligner_en_pro"},
 }
 SUPPORTED_LANGUAGES = tuple(DEFAULT_MODELS)
+
+# `align_batch`: utterances read ahead of WavLM, and utterances waiting for or
+# in decoding (their features stay on the device until then)
+LOAD_AHEAD = 256
+MAX_PENDING_DECODES = 256
 
 
 def _norm_lang(language: str) -> str:
@@ -83,8 +94,11 @@ class Aligner:
                    `huggingface-cli login`.
         language:  alignment language; must match the model's. Only 'en'
                    has a published model (NotImplementedError otherwise).
-        precision: 'fp16' | 'bf16' | 'fp32'. Defaults to fp16 on CUDA
-                   (verified boundary-safe, ~2x faster WavLM), fp32 on CPU.
+        precision: 'fp16' | 'bf16' | 'fp32'. Defaults to the model's
+                   `wavlm_precision` (that of its training features) if its
+                   meta records one, else fp16 on CUDA (verified
+                   boundary-safe for the published models, ~2x faster
+                   WavLM) and fp32 on CPU.
         """
         self.language = _norm_lang(language)
         self.model = NyraModel(resolve_model(model, language, pro))
@@ -97,7 +111,8 @@ class Aligner:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
         if precision is None:
-            precision = "fp16" if device.startswith("cuda") else "fp32"
+            precision = self.model.meta.get(
+                "wavlm_precision", "fp16" if device.startswith("cuda") else "fp32")
         self.precision = precision
         self.wavlm_batch_seconds = wavlm_batch_seconds
         self._wavlm = None
@@ -137,16 +152,20 @@ class Aligner:
 
     def features_torch(self, audio) -> "torch.Tensor":
         """Extract + project features fully on self.device (float32)."""
-        waveform = load_audio(audio)
-        raw = extract_wavlm(self.wavlm, [waveform],
-                            layer=self.model.meta["wavlm_layer"],
-                            lead_pad_samples=self.model.meta.get(
-                                "lead_pad_samples", LEAD_PAD_SAMPLES),
-                            device=self.device,
-                            batch_seconds=self.wavlm_batch_seconds,
-                            return_torch=True)[0]
-        return apply_chain_torch(raw, self.model.feature_chain,
-                                 self.model.torch_arrays(self.device))
+        return self.features_batch([load_audio(audio)])[0]
+
+    def features_batch(self, waveforms: list) -> list["torch.Tensor"]:
+        """Projected features of (1, N) 16 kHz waveforms, WavLM run batched."""
+        raws = extract_wavlm(self.wavlm, waveforms,
+                             layer=self.model.meta["wavlm_layer"],
+                             lead_pad_samples=self.model.meta.get(
+                                 "lead_pad_samples", LEAD_PAD_SAMPLES),
+                             device=self.device,
+                             batch_seconds=self.wavlm_batch_seconds,
+                             return_torch=True)
+        arrays = self.model.torch_arrays(self.device)
+        return [apply_chain_torch(raw, self.model.feature_chain, arrays)
+                for raw in raws]
 
     @property
     def all_pdfs(self) -> EmissionComputer:
@@ -266,6 +285,88 @@ class Aligner:
         feats = self.features_torch(audio)
         return self.align_features(feats, text)
 
+    def align_batch(self, items: Iterable[tuple], *, group_seconds: float = 600.0,
+                    load_workers: int = 8, decode_workers: int = 4,
+                    ) -> Iterator[tuple[int, AlignmentResult | Exception]]:
+        """Align many `(audio, text)` pairs for increased throughput.
+
+        Audio paths are decoded and resampled in `load_workers` processes
+        (0: in this thread) while WavLM runs on groups of about
+        `group_seconds` of audio; each utterance is then aligned by
+        `align_features` in one of `decode_workers` threads. Results are the
+        same as `align` up to WavLM's float rounding across batch contents.
+
+        Args:
+          items: `(audio, text)` pairs; audio as for `align`. Consumed lazily.
+          group_seconds: audio per WavLM call (the call still packs its
+            windows into forward passes of `wavlm_batch_seconds`).
+          load_workers: audio decoding processes.
+          decode_workers: alignment threads.
+
+        Yields:
+          `(index, result)` in completion order, `index` being the pair's
+          position in `items`; a failed utterance yields its exception as the
+          result.
+        """
+        _ = self.wavlm, self.all_pdfs   # load before the threads share them
+        loader = (ProcessPoolExecutor(
+            load_workers, mp_context=multiprocessing.get_context("spawn"))
+                  if load_workers > 0 else None)
+        decoder = ThreadPoolExecutor(decode_workers)
+        pending: dict[Future, int] = {}
+
+        def finished(block: bool) -> Iterator[tuple[int, AlignmentResult | Exception]]:
+            while pending and (block or len(pending) > MAX_PENDING_DECODES
+                               or any(f.done() for f in pending)):
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = pending.pop(future)
+                    error = future.exception()
+                    yield index, future.result() if error is None else error
+
+        def submit(group: list[tuple[int, str, torch.Tensor]]):
+            for (index, text, _), feats in zip(group, self._group_features(group)):
+                if isinstance(feats, Exception):
+                    pending[_failed(feats)] = index
+                else:
+                    pending[decoder.submit(self.align_features, feats, text)] = index
+
+        try:
+            group: list[tuple[int, str, torch.Tensor]] = []
+            samples = 0
+            for index, text, waveform in _load_ahead(items, loader):
+                if isinstance(waveform, Exception):
+                    yield index, waveform
+                    continue
+                group.append((index, text, waveform))
+                samples += waveform.shape[1]
+                if samples >= group_seconds * 16_000:
+                    submit(group)
+                    group, samples = [], 0
+                    yield from finished(block=False)
+            submit(group)
+            yield from finished(block=True)
+        finally:
+            decoder.shutdown(cancel_futures=True)
+            if loader is not None:
+                loader.shutdown(cancel_futures=True)
+
+    def _group_features(self, group: list[tuple]) -> list:
+        """Features per utterance of a group, or the exception for one that fails."""
+        waveforms = [waveform for _, _, waveform in group]
+        if not waveforms:
+            return []
+        try:
+            return self.features_batch(waveforms)
+        except Exception:                            # noqa: BLE001
+            results = []
+            for waveform in waveforms:
+                try:
+                    results.extend(self.features_batch([waveform]))
+                except Exception as error:           # noqa: BLE001
+                    results.append(error)
+            return results
+
     def align_features(self, feats, text: str,
                        junction_phones: list[str] | None = None,
                        junction_costs: dict[str, float] | None = None,
@@ -341,6 +442,41 @@ class Aligner:
             w.confidence = word_confidence(forced_ll[f0:f1], best_ll[f0:f1])
         return AlignmentResult(words, silences, skipped, duration,
                                num_text_tokens)
+
+
+def _read_waveform(path: str) -> np.ndarray:
+    """`load_audio` for a worker process, as an array (cheap to pickle)."""
+    return load_audio(path).numpy()
+
+
+def _failed(error: Exception) -> Future:
+    future: Future = Future()
+    future.set_exception(error)
+    return future
+
+
+def _load_ahead(items: Iterable[tuple], loader: ProcessPoolExecutor | None
+                ) -> Iterator[tuple[int, str, "torch.Tensor | Exception"]]:
+    """`(index, text, waveform)` in input order, paths decoded by `loader` up
+    to `LOAD_AHEAD` items ahead; a failed load gives its exception."""
+    queue: deque = deque()
+
+    def resolve(index, text, audio):
+        try:
+            if isinstance(audio, Future):
+                return index, text, torch.from_numpy(audio.result())
+            return index, text, load_audio(audio)
+        except Exception as error:                   # noqa: BLE001
+            return index, text, error
+
+    for index, (audio, text) in enumerate(items):
+        if loader is not None and isinstance(audio, (str, os.PathLike)):
+            audio = loader.submit(_read_waveform, os.fspath(audio))
+        queue.append((index, text, audio))
+        if len(queue) > LOAD_AHEAD:
+            yield resolve(*queue.popleft())
+    while queue:
+        yield resolve(*queue.popleft())
 
 
 def _word_type(word: str, phone: str, sound_tags: set[str]) -> str:

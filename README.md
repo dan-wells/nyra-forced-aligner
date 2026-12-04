@@ -338,6 +338,25 @@ word timestamp F1 at 20 ms):
 
 Longer pads, and a pad at the end as well, were measured and did worse.
 
+### Manifest mode
+
+Manifest mode aligns JSONL rows of `id`, `audio_path` and `text` through
+`Aligner.align_batch` and writes one JSONL row of word timings per utterance,
+in completion order; a rerun skips the ids already in `--out`:
+
+```bash
+nyra-align --manifest rows.jsonl --out words.jsonl --model my_model --positional --gpus 0,1
+```
+
+Each output row is `{"id", "words": [{"word", "start", "end", "confidence"}, ...]}`.
+With `--positional` (chars and lexicon models) it is
+`{"id", "words": [[start, end] | null, ...], "confidence": [c | null, ...]}`,
+one entry per `text.split()` token, null for punctuation-only tokens.
+A failed utterance gives `"words": null` and an `"error"`.
+`--gpus` runs one aligner process per GPU, `--shard I/N` takes every Nth row
+(e.g. to split a manifest across machines), and `--path-prefix-map OLD=NEW`
+rewrites audio paths.
+
 ## How it works
 
 The full story is in the deep-dive post:

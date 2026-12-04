@@ -319,3 +319,60 @@ def test_align_batch_matches_align(lexicon_model_dir, tmp_path, load_workers):
             continue
         assert results[index].positional() == expected.positional()
     assert isinstance(results[2], RuntimeError) and isinstance(results[3], RuntimeError)
+
+
+def _run_cli(monkeypatch, *argv):
+    import sys
+    from nyra_align import cli
+    monkeypatch.setattr("nyra_align.aligner.load_wavlm", lambda *a, **k: _TwoDimWavLM())
+    monkeypatch.setattr(sys, "argv", ["nyra-align", *argv])
+    cli.main()
+
+
+def test_manifest_mode_writes_resumable_word_timings(lexicon_model_dir, model_dir,
+                                                     tmp_path, monkeypatch):
+    import soundfile as sf
+    from nyra_align import Aligner
+
+    rng = np.random.RandomState(0)
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    rows = []
+    for i, seconds in enumerate([1.0, 0.05, 2.0, 1.5]):
+        sf.write(audio_dir / f"{i}.wav",
+                 0.3 * rng.randn(round(seconds * 16_000)).astype(np.float32), 16_000)
+        rows.append({"id": f"u{i}", "audio_path": f"/remote/{i}.wav", "text": "Ab, ba - ab"})
+    manifest = tmp_path / "rows.jsonl"
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "words.jsonl"
+    common = ["--manifest", str(manifest), "--out", str(out), "--model", str(lexicon_model_dir),
+              "--device", "cpu", "--load-workers", "0", "--path-prefix-map",
+              f"/remote={audio_dir}"]
+
+    _run_cli(monkeypatch, *common, "--positional", "--shard", "0/2")
+    with open(out, "a") as handle:
+        handle.write('{"id": "u9", "wor')                  # interrupted write
+    _run_cli(monkeypatch, *common, "--positional")
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sorted(line["id"] for line in lines) == ["u0", "u1", "u2", "u3"]
+    al = Aligner(lexicon_model_dir, device="cpu")
+    al._wavlm = _TwoDimWavLM()
+    for line in lines:
+        index = int(line["id"][1:])
+        if index == 1:
+            assert line["words"] is None and line["confidence"] is None
+            assert line["error"].startswith("RuntimeError")
+            continue
+        assert line == {"id": line["id"],
+                        **al.align(str(audio_dir / f"{index}.wav"), "Ab, ba - ab").positional()}
+        assert line["words"][2] is None and len(line["words"]) == 4
+
+    plain = tmp_path / "plain.jsonl"
+    _run_cli(monkeypatch, *common[:2], "--out", str(plain), *common[4:])
+    first = next(json.loads(line) for line in plain.read_text().splitlines()
+                 if json.loads(line)["id"] == "u0")
+    assert [w["word"] for w in first["words"]] == ["Ab,", "ba", "ab"]
+    assert set(first["words"][0]) == {"word", "start", "end", "confidence"}
+
+    with pytest.raises(SystemExit, match="--positional needs"):
+        _run_cli(monkeypatch, *common[:5], str(model_dir), *common[6:], "--positional")

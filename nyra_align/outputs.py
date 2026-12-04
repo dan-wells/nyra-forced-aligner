@@ -24,6 +24,8 @@ class Word:
     # 0..1, how well the audio under the word fits it (see confidence.py);
     # low values point at transcript errors and words displaced by them
     confidence: float | None = None
+    # index of the word's token in `text.split()`
+    position: int | None = None
 
 
 @dataclass
@@ -32,6 +34,9 @@ class AlignmentResult:
     silences: list[Phone]
     skipped: list[str]                    # tokens that could not be aligned
     duration: float
+    # number of `text.split()` tokens; None for the published models, whose
+    # tokenizer does not keep whitespace token positions
+    num_text_tokens: int | None = None
 
     @property
     def events(self) -> list[Word]:
@@ -58,6 +63,27 @@ class AlignmentResult:
                 for w in self.words
             ],
         }
+
+    def positional(self) -> dict:
+        """Word timings and confidences per whitespace token of the transcript.
+
+        Returns:
+          `{"words": [[start, end] | None, ...], "confidence": [float | None, ...]}`
+          with one entry per `text.split()` token, None for tokens that hold no
+          word (punctuation only).
+
+        Raises:
+          ValueError: for results of the published models.
+        """
+        if self.num_text_tokens is None:
+            raise ValueError("positional output needs a chars or lexicon model")
+        words: list = [None] * self.num_text_tokens
+        confidence: list = [None] * self.num_text_tokens
+        for w in self.words:
+            words[w.position] = [round(w.start, 3), round(w.end, 3)]
+            confidence[w.position] = (None if w.confidence is None
+                                      else round(w.confidence, 3))
+        return {"words": words, "confidence": confidence}
 
     def to_json(self, path: str | Path | None = None) -> str:
         s = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)

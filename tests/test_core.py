@@ -58,6 +58,22 @@ def model_dir(tmp_path_factory):
     return d
 
 
+@pytest.fixture(scope="session")
+def lexicon_model_dir(model_dir, tmp_path_factory):
+    """The tiny model as a version 2 lexicon-mode export, `S` as the OOV phone."""
+    d = tmp_path_factory.mktemp("tiny_lexicon_model")
+    (d / "model.npz").write_bytes((model_dir / "model.npz").read_bytes())
+    meta = json.loads((model_dir / "meta.json").read_text())
+    for key in ("espeak", "sound_tags"):
+        del meta[key]
+    meta["format_version"] = 2
+    meta["lexicon"] = {"mode": "lexicon", "normalizer": "chars_v1",
+                       "unk_word": "<unk>", "unk_phone": "S"}
+    (d / "meta.json").write_text(json.dumps(meta))
+    (d / "lexicon.txt").write_text("ab AA B\nba B AA\n<unk> S\n")
+    return d
+
+
 def _features(segments, frames_per_state=2, seed=0):
     """segments: list of phone names -> (feats, [(name, start_frame, end_frame)])."""
     rng = np.random.RandomState(seed)
@@ -131,6 +147,24 @@ def test_alignment_recovers_boundaries_and_backends_agree(model_dir):
     np_path = decode_with_ladder(graph, feats, comp, 0.1, al.model.beam_ladder)
     assert jit_path is not None and np.array_equal(jit_path, np_path)
     assert [seg[1] for seg in align_path(graph, np_path, 0.01)][0] == PHONES["SIL"]
+
+
+def test_positional_output_follows_whitespace_tokens(lexicon_model_dir, model_dir):
+    from nyra_align import Aligner
+    feats, spans = _features(["SIL", "AA", "B", "SIL", "B", "AA", "S", "SIL"])
+    al = Aligner(lexicon_model_dir, device="cpu")
+    res = al.align_features(feats, '-- "Ab," - ba. ... 20 --')
+    assert [w.word for w in res.words] == ['"Ab,"', "ba.", "20"]
+    out = res.positional()
+    assert [span is None for span in out["words"]] == [True, False, True, False, True, False, True]
+    assert [c is None for c in out["confidence"]] == [span is None for span in out["words"]]
+    starts = {1: spans[1][1], 3: spans[4][1], 5: spans[6][1]}
+    for position, frame in starts.items():
+        assert abs(out["words"][position][0] - frame * 0.01) <= 0.0101
+    assert al.align_features(feats[:6], "... !").positional() == {
+        "words": [None, None], "confidence": [None, None]}
+    with pytest.raises(ValueError):
+        Aligner(model_dir, device="cpu").align_features(feats, "ab ba").positional()
 
 
 def test_too_short_audio_fails_cleanly(model_dir):

@@ -44,10 +44,12 @@ class TextWord:
       raw: whitespace token as given, including any boundary punctuation.
       text: `raw` without boundary punctuation, original casing.
       form: normalised lexicon form of `text`.
+      position: index of `raw` among the transcript's whitespace tokens.
     """
     raw: str
     text: str
     form: str
+    position: int
 
 
 @dataclass
@@ -103,7 +105,7 @@ def split_text(text: str) -> SplitText:
     """Split a transcript into words and per-boundary punctuation."""
     words: list[TextWord] = []
     boundaries: list[list[str]] = [[]]
-    for raw in text.split():
+    for position, raw in enumerate(text.split()):
         begin, end = 0, len(raw)
         while begin < end and is_boundary_punct(raw[begin]):
             begin += 1
@@ -115,6 +117,6 @@ def split_text(text: str) -> SplitText:
         if begin:
             boundaries[-1].append(raw[:begin])
         words.append(TextWord(raw=raw, text=raw[begin:end],
-                              form=normalize(raw[begin:end])))
+                              form=normalize(raw[begin:end]), position=position))
         boundaries.append([raw[end:]] if end < len(raw) else [])
     return SplitText(words=words, boundaries=[" ".join(b) for b in boundaries])

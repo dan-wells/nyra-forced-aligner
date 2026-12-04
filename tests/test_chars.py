@@ -10,6 +10,7 @@ def test_boundary_punctuation_goes_to_the_boundary_it_touches():
     assert [w.text for w in split.words] == ["Well", "she", "said", "you", "know", "right"]
     assert split.boundaries == ['"', ',"', "", "--", "-", "... (", ")?"]
     assert split.words[0].raw == '"Well,"'
+    assert [w.position for w in split.words] == [0, 1, 2, 4, 5, 6]
 
 
 def test_punctuation_only_and_empty_text():

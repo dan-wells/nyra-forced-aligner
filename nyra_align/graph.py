@@ -38,6 +38,7 @@ class Token:
     original: str                  # raw token as given by the user
     prons: list[list[str]]         # alternative pronunciations (phone names)
     index: int                     # token position in the transcript
+    position: int | None = None    # index in `text.split()`
 
 
 @dataclass

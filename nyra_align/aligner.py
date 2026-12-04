@@ -178,10 +178,11 @@ class Aligner:
         for word in chars.split_text(text).words:
             spelling = chars.pronounce(word.form, config["inventory"])
             if spelling is None:
-                tokens.append(self._unk_token(word.raw, len(tokens)))
+                tokens.append(self._unk_token(word, len(tokens)))
             else:
                 tokens.append(Token(word=word.form, original=word.raw,
-                                    prons=[spelling], index=len(tokens)))
+                                    prons=[spelling], index=len(tokens),
+                                    position=word.position))
         return tokens
 
     def _tokenize_lexicon(self, text: str) -> list[Token]:
@@ -197,15 +198,17 @@ class Aligner:
                     log.info("OOV %r -> espeak %s", word.raw, " ".join(pron))
             if word.form in self.lexicon:
                 tokens.append(Token(word=word.form, original=word.raw,
-                                    prons=self.lexicon[word.form], index=len(tokens)))
+                                    prons=self.lexicon[word.form], index=len(tokens),
+                                    position=word.position))
             else:
-                tokens.append(self._unk_token(word.raw, len(tokens)))
+                tokens.append(self._unk_token(word, len(tokens)))
         return tokens
 
-    def _unk_token(self, raw: str, index: int) -> Token:
+    def _unk_token(self, word: chars.TextWord, index: int) -> Token:
         config = self.model.lexicon_config
-        return Token(word=config["unk_word"], original=raw,
-                     prons=[[config["unk_phone"]]], index=index)
+        return Token(word=config["unk_word"], original=word.raw,
+                     prons=[[config["unk_phone"]]], index=index,
+                     position=word.position)
 
     def _tokenize_published(self, text: str) -> tuple[list[Token], list[str]]:
         """Look words up in the lexicon under the published text rules; espeak
@@ -270,8 +273,10 @@ class Aligner:
         model = self.model
         tokens, skipped = self.tokenize(text)
         duration = len(feats) * model.frame_shift
+        num_text_tokens = (len(text.split())
+                           if model.lexicon_config is not None else None)
         if not tokens:
-            return AlignmentResult([], [], skipped, duration)
+            return AlignmentResult([], [], skipped, duration, num_text_tokens)
         ac_scale = model.acoustic_scale if acoustic_scale is None else acoustic_scale
 
         graph = build_graph(tokens, model, junction_phones, junction_costs)
@@ -323,7 +328,8 @@ class Aligner:
             f1 = round(end / model.frame_shift)
             if not words or words[-1]._tok_idx != tok_idx:  # type: ignore
                 w = Word(word=tok.original, start=start, end=end,
-                         type=_word_type(tok.word, name, sound_tags))
+                         type=_word_type(tok.word, name, sound_tags),
+                         position=tok.position)
                 w._tok_idx = tok_idx  # type: ignore
                 words.append(w)
                 spans.append([f0, f1])
@@ -333,7 +339,8 @@ class Aligner:
         for w, (f0, f1) in zip(words, spans):
             del w._tok_idx  # type: ignore
             w.confidence = word_confidence(forced_ll[f0:f1], best_ll[f0:f1])
-        return AlignmentResult(words, silences, skipped, duration)
+        return AlignmentResult(words, silences, skipped, duration,
+                               num_text_tokens)
 
 
 def _word_type(word: str, phone: str, sound_tags: set[str]) -> str:

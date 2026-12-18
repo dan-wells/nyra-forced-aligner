@@ -19,6 +19,7 @@ self-contained:
   * kaldi: a standard Kaldi LDA(+MLLT) model directory (e.g. from
     `steps/train_lda_mllt.sh`) with its lang dir and feature settings. With
     `--pron-src chars`, words are spelled by `nyra_align.chars`; with
+    `--pron-src espeak`, they are pronounced by `nyra_align.espeak`; with
     `--pron-src lexicon`, they are looked up in the lang dir's lexicon after
     `nyra_align.chars` normalization, with espeak G2P for OOV words if
     `--phone-map` is given.
@@ -43,7 +44,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import chars
+from . import chars, espeak
 from .kaldi_text import TransitionModel, parse_mdl, parse_tree
 from .model import FORMAT_VERSION
 
@@ -55,6 +56,8 @@ KALDI_TRANSITION_SCALE = 1.0
 KALDI_SELF_LOOP_SCALE = 0.1
 
 BEAM_LADDER = [[40, 160], [100, 400], [2000, 40000]]
+
+DEFAULT_LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
 # espeak misreads these; hand-crafted pronunciations in training conventions
 # (mirrors evaluation/extend_eval_lexicon.py).
@@ -299,6 +302,22 @@ def _read_lexicon(lang_dir: Path) -> dict[str, list[list[str]]]:
     return lexicon
 
 
+def _check_espeak_lexicon(lexicon: dict[str, list[list[str]]], config: dict) -> None:
+    """Check that `nyra_align.espeak` with the model's settings reproduces the
+    training lexicon, so inference pronounces every training word as trained."""
+    pronouncer = espeak.Espeak(config["language"], config["letters"], config["inventory"])
+    words = [word for word in lexicon if word != config["unk_word"]]
+    prons = pronouncer.pronounce(words, njobs=min(os.cpu_count() or 1, 16))
+    differ = [(word, lexicon[word], pron) for word, pron in zip(words, prons)
+              if [pron] != lexicon[word]]
+    if differ:
+        examples = "; ".join(f"{word}: {prons} vs {pron}" for word, prons, pron in differ[:5])
+        raise ValueError(f"espeak ({config['espeak_version']}, {config['language']}, "
+                         f"{len(config['letters'])} letters) pronounces {len(differ)} of "
+                         f"{len(words)} lexicon words differently from training, e.g. "
+                         f"{examples}")
+
+
 def _splice_context(model_dir: Path) -> int:
     opts = dict(re.findall(r"--(left|right)-context=(\d+)",
                            (model_dir / "splice_opts").read_text()))
@@ -312,7 +331,7 @@ def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: P
                  kaldi_bin: str | None, pron_src: str,
                  beam_ladder: list[list[int]] | None = None, phone_map: Path | None = None,
                  espeak_language: str = "en-us", espeak_with_stress: bool = False,
-                 language: str = "en") -> Path:
+                 language: str = "en", letters: str = DEFAULT_LETTERS) -> Path:
     """Export a Kaldi LDA(+MLLT) model.
 
     Args:
@@ -322,15 +341,18 @@ def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: P
       feats_config: `feats_config.json` written with the training features.
       out_dir: output model directory.
       kaldi_bin: directory with the Kaldi binaries, or None to use PATH.
-      pron_src: "chars" (non-silence phones are the character inventory) or
+      pron_src: "chars" (non-silence phones are the character inventory),
+        "espeak" (non-silence phones are the espeak phone inventory) or
         "lexicon" (the lang dir's lexicon).
       beam_ladder: (beam, retry beam) pairs, tried in order until one
         succeeds; None for the published models' beams.
       phone_map: espeak IPA -> model phone mapping, enabling G2P for OOV
         words (lexicon only).
-      espeak_language: espeak voice for G2P.
+      espeak_language: espeak voice for G2P or `pron_src` espeak.
       espeak_with_stress: whether the phone map expects stress marks.
       language: language code recorded in `meta.json`.
+      letters: characters a word must be spelled with to be phonemized
+        (`pron_src` espeak).
     """
     model_dir, lang_dir, out_dir = Path(model_dir), Path(lang_dir), Path(out_dir)
     if phone_map is not None and pron_src != "lexicon":
@@ -370,11 +392,18 @@ def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: P
                          f"pronunciation, got {unk_prons}")
     lexicon_config = {"mode": pron_src, "normalizer": chars.NORMALIZER,
                       "unk_word": unk_word, "unk_phone": unk_prons[0][0]}
-    if pron_src == "chars":
+    if pron_src in ("chars", "espeak"):
         lexicon_config["inventory"] = (
             lang_dir / "phones" / "nonsilence.txt").read_text().split()
-        summary = f"{len(lexicon_config['inventory'])} characters"
-    else:
+        summary = (f"{len(lexicon_config['inventory'])} "
+                   f"{'characters' if pron_src == 'chars' else 'espeak phones'}")
+    if pron_src == "espeak":
+        lexicon_config.update(rules=espeak.RULES, language=espeak_language,
+                              espeak_version=espeak.espeak_version(),
+                              letters=list(dict.fromkeys(letters)))
+        _check_espeak_lexicon(lexicon, lexicon_config)
+        summary += f" (espeak {lexicon_config['espeak_version']} {espeak_language})"
+    elif pron_src == "lexicon":
         (out_dir / "lexicon.txt").write_text("".join(
             f"{word} {' '.join(pron)}\n"
             for word, prons in lexicon.items() for pron in prons))
@@ -443,16 +472,19 @@ def main() -> None:
     ap.add_argument("--lang-dir", default=None, help="Kaldi lang dir")
     ap.add_argument("--feats-config", default=None,
                     help="feats_config.json of the training features")
-    ap.add_argument("--pron-src", choices=["lexicon", "chars"], default=None,
-                    help="whether to get pronunciations from a lexicon file or by "
-                    "splitting words into characters")
+    ap.add_argument("--pron-src", choices=["lexicon", "chars", "espeak"], default=None,
+                    help="whether to get pronunciations from a lexicon file, by "
+                    "splitting words into characters or from espeak")
     ap.add_argument("--beam-ladder", type=_beam_pair, nargs="+", default=None,
                     metavar="BEAM,RETRY",
                     help="decoding beam/retry-beam pairs, tried in order until one succeeds")
     ap.add_argument("--espeak-language", default=None,
-                    help="espeak voice for G2P (default en-us)")
+                    help="espeak voice for G2P or --pron-src espeak (default en-us)")
     ap.add_argument("--espeak-with-stress", choices=["true", "false"], default=None,
                     help="whether the phone map expects stress marks (default false)")
+    ap.add_argument("--letters", default=None,
+                    help=f"letters of words pronounced by --pron-src espeak "
+                    f"(default {DEFAULT_LETTERS})")
     ap.add_argument("--language", default=None,
                     help="model language code for meta.json (default en)")
     args = ap.parse_args()
@@ -460,17 +492,21 @@ def main() -> None:
     if args.model_src == "kaldi":
         if not args.lang_dir or not args.feats_config or not args.pron_src:
             ap.error("--model-src kaldi needs --lang-dir, --feats-config and --pron-src")
-        if (args.espeak_language or args.espeak_with_stress) and not args.phone_map:
-            ap.error("--espeak-language and --espeak-with-stress need --phone-map")
+        if args.espeak_with_stress and not args.phone_map:
+            ap.error("--espeak-with-stress needs --phone-map")
+        if args.espeak_language and not (args.phone_map or args.pron_src == "espeak"):
+            ap.error("--espeak-language needs --phone-map or --pron-src espeak")
+        if args.letters and args.pron_src != "espeak":
+            ap.error("--letters needs --pron-src espeak")
         export_kaldi(Path(args.model_dir), Path(args.lang_dir), Path(args.feats_config),
                      Path(args.out), args.kaldi_bin, args.pron_src, args.beam_ladder,
                      Path(args.phone_map) if args.phone_map else None,
                      args.espeak_language or "en-us", args.espeak_with_stress == "true",
-                     args.language or "en")
+                     args.language or "en", args.letters or DEFAULT_LETTERS)
     else:
         kaldi_only = [f"--{name.replace('_', '-')}" for name in
                       ("lang_dir", "feats_config", "pron_src", "beam_ladder", "espeak_language",
-                       "espeak_with_stress", "language")
+                       "espeak_with_stress", "language", "letters")
                       if getattr(args, name) is not None]
         if kaldi_only:
             ap.error(f"options for --model-src kaldi only: {' '.join(kaldi_only)}")

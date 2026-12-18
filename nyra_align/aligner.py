@@ -11,10 +11,12 @@ Words get their pronunciations in one of three ways:
     without a pronunciation are skipped;
   * `lexicon.mode` chars: the phones are characters, and every word is spelled
     with `nyra_align.chars`;
+  * `lexicon.mode` espeak: the phones are espeak's, and every word is
+    pronounced with `nyra_align.espeak`;
   * `lexicon.mode` lexicon: words split and normalised with `nyra_align.chars`
     are looked up in the model's lexicon, with espeak for OOV words when the
     model has a phone map.
-In both `lexicon` modes, words without a pronunciation align as the OOV word.
+In all `lexicon` modes, words without a pronunciation align as the OOV word.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import chars
+from . import chars, espeak
 from .confidence import frame_log_likelihoods, word_confidence
 from .decoder import EmissionComputer, align_path, decode_with_ladder
 from .decoder_gpu import _emission_costs, viterbi_gpu
@@ -122,6 +124,9 @@ class Aligner:
             raise ValueError(
                 f"model text rules {lexicon_config['normalizer']!r} differ from "
                 f"this nyra-align's {chars.NORMALIZER!r}")
+        self.espeak = None
+        if lexicon_config is not None and lexicon_config["mode"] == "espeak":
+            self.espeak = _espeak_for(lexicon_config)
         self.g2p = None
         if self.model.phone_map is not None:
             self.g2p = G2P(self.model.phone_map,
@@ -186,47 +191,36 @@ class Aligner:
         config = self.model.lexicon_config
         if config is None:
             return self._tokenize_published(text)
-        if config["mode"] == "chars":
-            return self._tokenize_chars(text), []
-        return self._tokenize_lexicon(text), []
-
-    def _tokenize_chars(self, text: str) -> list[Token]:
-        """Spell each word; unspellable words become the OOV word."""
-        config = self.model.lexicon_config
-        tokens: list[Token] = []
-        for word in chars.split_text(text).words:
-            spelling = chars.pronounce(word.form, config["inventory"])
-            if spelling is None:
-                tokens.append(self._unk_token(word, len(tokens)))
+        words = chars.split_text(text).words
+        if config["mode"] == "lexicon":
+            prons = [self._lexicon_prons(word) for word in words]
+        else:
+            if config["mode"] == "chars":
+                single = [chars.pronounce(word.form, config["inventory"]) for word in words]
             else:
-                tokens.append(Token(word=word.form, original=word.raw,
-                                    prons=[spelling], index=len(tokens),
-                                    position=word.position))
-        return tokens
+                single = self.espeak.pronounce([word.form for word in words])
+            prons = [None if pron is None else [pron] for pron in single]
+        return [self._token(word, index, word_prons)
+                for index, (word, word_prons) in enumerate(zip(words, prons))], []
 
-    def _tokenize_lexicon(self, text: str) -> list[Token]:
-        """Look normalised words up in the lexicon, espeak the OOVs if possible;
-        words without a pronunciation become the OOV word."""
-        known_phones = set(self.model.phone_to_id)
-        tokens: list[Token] = []
-        for word in chars.split_text(text).words:
-            if word.form not in self.lexicon and self.g2p is not None:
-                pron = self.g2p.pronounce(word.form)
-                if pron and all(p in known_phones for p in pron):
-                    self.lexicon[word.form] = [pron]
-                    log.info("OOV %r -> espeak %s", word.raw, " ".join(pron))
-            if word.form in self.lexicon:
-                tokens.append(Token(word=word.form, original=word.raw,
-                                    prons=self.lexicon[word.form], index=len(tokens),
-                                    position=word.position))
-            else:
-                tokens.append(self._unk_token(word, len(tokens)))
-        return tokens
+    def _lexicon_prons(self, word: chars.TextWord) -> list[list[str]] | None:
+        """Lexicon pronunciations of a word, espeaking an OOV word if possible."""
+        if word.form not in self.lexicon and self.g2p is not None:
+            pron = self.g2p.pronounce(word.form)
+            if pron and all(p in self.model.phone_to_id for p in pron):
+                self.lexicon[word.form] = [pron]
+                log.info("OOV %r -> espeak %s", word.raw, " ".join(pron))
+        return self.lexicon.get(word.form)
 
-    def _unk_token(self, word: chars.TextWord, index: int) -> Token:
-        config = self.model.lexicon_config
-        return Token(word=config["unk_word"], original=word.raw,
-                     prons=[[config["unk_phone"]]], index=index,
+    def _token(self, word: chars.TextWord, index: int,
+               prons: list[list[str]] | None) -> Token:
+        """The token of a word; one without pronunciations is the OOV word."""
+        if prons is None:
+            config = self.model.lexicon_config
+            return Token(word=config["unk_word"], original=word.raw,
+                         prons=[[config["unk_phone"]]], index=index,
+                         position=word.position)
+        return Token(word=word.form, original=word.raw, prons=prons, index=index,
                      position=word.position)
 
     def _tokenize_published(self, text: str) -> tuple[list[Token], list[str]]:
@@ -442,6 +436,19 @@ class Aligner:
             w.confidence = word_confidence(forced_ll[f0:f1], best_ll[f0:f1])
         return AlignmentResult(words, silences, skipped, duration,
                                num_text_tokens)
+
+
+def _espeak_for(config: dict) -> espeak.Espeak:
+    """The espeak pronouncer of an `espeak` model; warns if this espeak
+    library differs from the one the model was exported with."""
+    if config["rules"] != espeak.RULES:
+        raise ValueError(f"model espeak rules {config['rules']!r} differ from "
+                         f"this nyra-align's {espeak.RULES!r}")
+    version = espeak.espeak_version()
+    if version != config["espeak_version"]:
+        log.warning("espeak %s differs from the model's espeak %s; pronunciations "
+                    "may differ from training", version, config["espeak_version"])
+    return espeak.Espeak(config["language"], config["letters"], config["inventory"])
 
 
 def _read_waveform(path: str) -> np.ndarray:

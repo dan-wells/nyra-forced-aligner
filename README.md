@@ -156,6 +156,12 @@ sets how words get their phones:
 - `chars`: the phones are characters, and each word is spelled out; words with
   characters outside the model's inventory (digits, symbols) align as the lang
   dir's OOV word.
+- `espeak`: the phones are espeak's own (default `--espeak-language en-us`),
+  without stress and length marks. Only words spelled with expected `--letters`
+  are phonemized (default `a-z`), and words that are not, or whose pronunciation
+  has a phone outside the model's inventory, align as the OOV word. The export
+  checks that the installed espeak reproduces the lang dir's lexicon and records
+  the espeak version; `Aligner` warns if run with a different one.
 - `lexicon`: words are looked up in the lang dir's lexicon. With `--phone-map`
   (espeak IPA -> model phones, plus `--espeak-language`), words missing from it
   are pronounced with espeak; words without a pronunciation align as the OOV

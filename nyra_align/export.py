@@ -351,8 +351,8 @@ def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: P
       espeak_language: espeak voice for G2P or `pron_src` espeak.
       espeak_with_stress: whether the phone map expects stress marks.
       language: language code recorded in `meta.json`.
-      letters: characters a word must be spelled with to be phonemized
-        (`pron_src` espeak).
+      letters: characters a word must be spelled with to be phonemized, and
+        which are kept composed in lexicon forms (`pron_src` espeak, lexicon).
     """
     model_dir, lang_dir, out_dir = Path(model_dir), Path(lang_dir), Path(out_dir)
     if phone_map is not None and pron_src != "lexicon":
@@ -397,10 +397,11 @@ def export_kaldi(model_dir: Path, lang_dir: Path, feats_config: Path, out_dir: P
             lang_dir / "phones" / "nonsilence.txt").read_text().split()
         summary = (f"{len(lexicon_config['inventory'])} "
                    f"{'characters' if pron_src == 'chars' else 'espeak phones'}")
+    lexicon_config["letters"] = (lexicon_config["inventory"] if pron_src == "chars"
+                                 else list(dict.fromkeys(letters)))
     if pron_src == "espeak":
         lexicon_config.update(rules=espeak.RULES, language=espeak_language,
-                              espeak_version=espeak.espeak_version(),
-                              letters=list(dict.fromkeys(letters)))
+                              espeak_version=espeak.espeak_version())
         _check_espeak_lexicon(lexicon, lexicon_config)
         summary += f" (espeak {lexicon_config['espeak_version']} {espeak_language})"
     elif pron_src == "lexicon":
@@ -483,8 +484,8 @@ def main() -> None:
     ap.add_argument("--espeak-with-stress", choices=["true", "false"], default=None,
                     help="whether the phone map expects stress marks (default false)")
     ap.add_argument("--letters", default=None,
-                    help=f"letters of words pronounced by --pron-src espeak "
-                    f"(default {DEFAULT_LETTERS})")
+                    help=f"expected letters of words pronounced by --pron-src espeak, kept "
+                    f"composed in lexicon forms (default {DEFAULT_LETTERS})")
     ap.add_argument("--language", default=None,
                     help="model language code for meta.json (default en)")
     args = ap.parse_args()
@@ -496,8 +497,9 @@ def main() -> None:
             ap.error("--espeak-with-stress needs --phone-map")
         if args.espeak_language and not (args.phone_map or args.pron_src == "espeak"):
             ap.error("--espeak-language needs --phone-map or --pron-src espeak")
-        if args.letters and args.pron_src != "espeak":
-            ap.error("--letters needs --pron-src espeak")
+        if args.letters and args.pron_src == "chars":
+            ap.error("a chars model's letters are its inventory; --letters needs "
+                     "--pron-src espeak or lexicon")
         export_kaldi(Path(args.model_dir), Path(args.lang_dir), Path(args.feats_config),
                      Path(args.out), args.kaldi_bin, args.pron_src, args.beam_ladder,
                      Path(args.phone_map) if args.phone_map else None,

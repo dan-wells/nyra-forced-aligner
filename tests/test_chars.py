@@ -33,6 +33,23 @@ def test_normalize():
     assert normalize("well\u2011known") == "well-known"
 
 
+def test_normalize_keeps_composed_letters():
+    french = set(LETTERS) | set("\u00e0\u00e2\u00e7\u00e9\u00e8\u00ea\u00eb\u00ee\u00ef\u00f4\u0153\u00f9\u00fb\u00fc\u00ff")
+    assert normalize("\u00c9t\u00e9", french) == "\u00e9t\u00e9"
+    assert normalize("e\u0301te\u0301", french) == "\u00e9t\u00e9"   # decomposed input
+    assert normalize("M\u00fcller-Stra\u00dfe", french) == "m\u00fcller-strasse"
+    assert normalize("A\u00f1o", french) == "ano"                     # not a letter: folded
+    assert normalize("\ufb01n", french) == "fin"                       # compatibility folding
+    for word in ("Caf\u00e9", "Stra\u00dfe", "na\u00efve", "I\u0307stanbul", "\uff21b"):
+        assert normalize(word, LETTERS) == normalize(word)
+
+
+def test_split_text_letters():
+    letters = set(LETTERS) | {"\u00f1"}
+    assert [w.form for w in split_text("\u00bfEl A\u00d1O pasado?", letters).words] == [
+        "el", "a\u00f1o", "pasado"]
+
+
 def test_pronounce_drops_silent_marks_and_rejects_unspellable():
     assert pronounce("don't", LETTERS) == list("dont")
     assert pronounce("well-known", LETTERS) == list("wellknown")

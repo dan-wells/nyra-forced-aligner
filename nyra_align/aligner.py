@@ -120,10 +120,13 @@ class Aligner:
         self._wavlm = None
         self._all_pdfs = None
         lexicon_config = self.model.lexicon_config
-        if lexicon_config is not None and lexicon_config["normalizer"] != chars.NORMALIZER:
+        if lexicon_config is not None and lexicon_config["normalizer"] not in chars.NORMALIZERS:
             raise ValueError(
-                f"model text rules {lexicon_config['normalizer']!r} differ from "
-                f"this nyra-align's {chars.NORMALIZER!r}")
+                f"model text rules {lexicon_config['normalizer']!r} are not among "
+                f"this nyra-align's {chars.NORMALIZERS}")
+        self.letters = None
+        if lexicon_config is not None and lexicon_config["normalizer"] != "chars_v1":
+            self.letters = set(lexicon_config["letters"])
         self.espeak = None
         if lexicon_config is not None and lexicon_config["mode"] == "espeak":
             self.espeak = _espeak_for(lexicon_config)
@@ -191,7 +194,7 @@ class Aligner:
         config = self.model.lexicon_config
         if config is None:
             return self._tokenize_published(text)
-        words = chars.split_text(text).words
+        words = chars.split_text(text, self.letters).words
         if config["mode"] == "lexicon":
             prons = [self._lexicon_prons(word) for word in words]
         else:

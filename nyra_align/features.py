@@ -28,6 +28,8 @@ HOP = 320
 # against 0.48 s, 1 s and an extra trailing pad: 0.24 s at the start only is best.
 LEAD_PAD_SAMPLES = 12 * HOP
 
+_WAVLM_CACHE: dict[tuple, "torch.nn.Module"] = {}
+
 
 def wavlm_frames(num_samples: int) -> int:
     """Frames WavLM returns for `num_samples` of 16 kHz audio in one pass."""
@@ -61,13 +63,19 @@ def stitch_windows(starts: list[int], window_feats: list) -> "torch.Tensor":
 def load_wavlm(model_name: str = "microsoft/wavlm-large",
                device: str = "cpu",
                dtype: "torch.dtype | None" = None) -> "torch.nn.Module":
-    from transformers import WavLMModel
-    model = WavLMModel.from_pretrained(model_name)
-    model.eval()
-    model.to(device)
-    if dtype is not None and dtype != torch.float32:
-        model.to(dtype)
-    return model
+    """WavLM in eval mode, shared by every caller asking for the same
+    `(model_name, device, dtype)` (e.g. aligners of several languages)."""
+    key = (model_name, str(torch.device(device)), dtype or torch.float32)
+    if key not in _WAVLM_CACHE:
+        from transformers import WavLMModel
+        model = WavLMModel.from_pretrained(model_name)
+        model.eval()
+        model.to(device)
+        if dtype is not None and dtype != torch.float32:
+            model.to(dtype)
+        _WAVLM_CACHE[key] = model
+    return _WAVLM_CACHE[key]
+
 
 
 def _read_file(path: str) -> tuple[np.ndarray, int]:
